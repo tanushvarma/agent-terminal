@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Cross-tab interactive notifier for Antigravity CLI (agy) and Claude Code."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+LOCK_DIR = Path("/tmp/agent-notify-locks")
+MOSHI_TOKEN_PATH = Path.home() / ".config" / "moshi" / "token"
+MOSHI_WEBHOOK_URL = "https://api.getmoshi.app/api/webhook"
+IDLE_PUSH_THRESHOLD_SEC = 60.0
+
+
+def _run(cmd: list[str], timeout: float = 2.0) -> str:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _frontmost_app() -> str:
+    return _run(
+        [
+            "osascript",
+            "-e",
+            'tell application "System Events" to get name of first application process whose frontmost is true',
+        ]
+    )
+
+
+def _mac_idle_seconds() -> float:
+    out = _run(["ioreg", "-r", "-c", "IOHIDSystem", "-d", "1"])
+    if not out:
+        return 0.0
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+    if not m:
+        return 0.0
+    try:
+        return int(m.group(1)) / 1_000_000_000.0
+    except ValueError:
+        return 0.0
+
+
+def _find_moshi_hook() -> str | None:
+    found = shutil.which("moshi-hook")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "moshi-hook"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _send_moshi_push(title: str, body: str, source: str = "agent", label: str = "") -> None:
+    moshi_bin = _find_moshi_hook()
+    if moshi_bin:
+        safe_source = re.sub(r"[^a-z0-9._-]", "-", source.lower()).strip("-") or "agent"
+        cmd = [moshi_bin, "notify", "--source", safe_source]
+        if label:
+            cmd.extend(["--label", label])
+        cmd.extend(["--title", title, body])
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return
+
+    try:
+        token = MOSHI_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if not token:
+        return
+    payload = json.dumps({"token": token, "title": title, "message": body}).encode("utf-8")
+    req = urllib.request.Request(
+        MOSHI_WEBHOOK_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+
+def _send_macos_banner(title: str, subtitle: str, body: str) -> None:
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:180]
+
+    script = (
+        f'display notification "{esc(body)}" '
+        f'with title "{esc(title)}" subtitle "{esc(subtitle)}" sound name "Glass"'
+    )
+    subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _pane_info(pane_id: str) -> dict[str, str]:
+    raw = _run(
+        [
+            "tmux",
+            "display-message",
+            "-t",
+            pane_id,
+            "-p",
+            "#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{session_attached}",
+        ]
+    )
+    parts = raw.split("|")
+    if len(parts) != 5:
+        return {}
+    return {
+        "session": parts[0],
+        "win_idx": parts[1],
+        "win_name": parts[2],
+        "win_active": parts[3],
+        "sess_attached": parts[4],
+    }
+
+
+def _extract_prompt_info(harness: str, event: str, payload: dict[str, Any]) -> tuple[str, str, list[str]]:
+    """Return (mode, summary_text, options). mode is 'question' or 'response'."""
+    if event == "question":
+        questions: list[dict[str, Any]] = []
+        if harness == "agy":
+            questions = (payload.get("toolCall") or {}).get("args", {}).get("questions") or []
+        else:
+            questions = (payload.get("tool_input") or {}).get("questions") or []
+        if questions:
+            q0 = questions[0]
+            q_text = str(q0.get("question") or q0.get("header") or "Agent has a question")
+            raw_opts = q0.get("options") or []
+            opts = [
+                str(o.get("label") if isinstance(o, dict) else o)
+                for o in raw_opts
+            ]
+            return "question", q_text, opts
+        return "question", "Agent is waiting for your choice", []
+
+    msg = str(payload.get("message") or payload.get("last_assistant_message") or "").strip()
+    return "response", msg, []
+
+
+def _capture_pane_tail(pane_id: str) -> str:
+    out = _run(["tmux", "capture-pane", "-pt", pane_id, "-S", "-18"])
+    lines = [ln.rstrip() for ln in out.splitlines() if ln.strip()]
+    return "\n".join(lines[-8:])
+
+
+def _dedup_ok(pane_id: str, event: str) -> bool:
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    safe = pane_id.replace("%", "p")
+    lock_file = LOCK_DIR / f"{safe}.ts"
+    now = time.time()
+    if event == "stop" and lock_file.exists():
+        try:
+            prev_ts = float(lock_file.read_text().strip())
+            if now - prev_ts < 3.0:
+                return False
+        except ValueError:
+            pass
+    lock_file.write_text(str(now))
+    return True
+
+
+def _run_popup(data_path: str) -> None:
+    p = Path(data_path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    finally:
+        p.unlink(missing_ok=True)
+
+    harness = data["harness"]
+    mode = data["mode"]
+    pane_id = data["pane_id"]
+    target = f'{data["session"]}:{data["win_idx"]}:{data["win_name"]}'
+    summary = data["summary"]
+    options: list[str] = data.get("options") or []
+
+    # Tokyo Night ANSI palette
+    blue = "\033[1;38;2;122;162;247m"
+    purple = "\033[1;38;2;187;154;247m"
+    green = "\033[1;38;2;158;206;106m"
+    red = "\033[1;38;2;247;118;142m"
+    yellow = "\033[1;38;2;224;175;104m"
+    dim = "\033[38;2;86;95;137m"
+    reset = "\033[0m"
+
+    print(f"\n {blue}⚡ {harness.upper()}{reset} {dim}in {target}{reset}")
+    print(f" {dim}{'─' * 68}{reset}")
+    for line in summary.splitlines()[:8]:
+        print(f" {line[:70]}")
+    if options:
+        print()
+        for idx, opt in enumerate(options[:4], 1):
+            marker = f"{green}▸{reset}" if idx == 1 else f"{dim}·{reset}"
+            print(f"  {marker} {idx}. {opt[:64]}")
+    print(f"\n {dim}{'─' * 68}{reset}")
+    if mode == "question":
+        print(
+            f" {green}[y]{reset} Yes / Recommended   "
+            f"{red}[n]{reset} No (option 2)   "
+            f"{purple}[g]{reset} Go to tab   "
+            f"{yellow}[Esc]{reset} Dismiss"
+        )
+    else:
+        print(
+            f" {green}[y]{reset} Reply 'yes'   "
+            f"{red}[n]{reset} Reply 'no'   "
+            f"{purple}[g]{reset} Go to tab   "
+            f"{yellow}[Esc]{reset} Dismiss"
+        )
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    if ch in ("y", "Y", "\r", "\n"):
+        if mode == "question":
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-m"], check=False)
+        else:
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "yes"], check=False)
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-m"], check=False)
+    elif ch in ("n", "N"):
+        if mode == "question":
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "Down"], check=False)
+            time.sleep(0.05)
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-m"], check=False)
+        else:
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "no"], check=False)
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-m"], check=False)
+    elif ch in ("g", "G"):
+        subprocess.run(
+            ["tmux", "switch-client", "-t", f'{data["session"]}:{data["win_idx"]}'], check=False
+        )
+        subprocess.run(["tmux", "select-pane", "-t", pane_id], check=False)
+
+
+def _worker(harness: str, event: str, pane_id: str, data_path: str) -> None:
+    time.sleep(0.4)
+    p = Path(data_path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except OSError:
+        return
+
+    info = _pane_info(pane_id) if pane_id else {}
+    front = _frontmost_app()
+    in_wezterm = "wezterm" in front.lower()
+    idle_sec = _mac_idle_seconds()
+
+    if not data.get("summary"):
+        data["summary"] = _capture_pane_tail(pane_id) if pane_id else f"{harness} responded."
+    data["session"] = info.get("session", "tmux")
+    data["win_idx"] = info.get("win_idx", "2")
+    data["win_name"] = info.get("win_name", "agents")
+
+    title = f"{harness.upper()} · {data['session']}:{data['win_name']}"
+    subtitle = "Waiting for Yes/No" if data["mode"] == "question" else "Finished responding"
+    summary = data["summary"]
+    push_body = f"{subtitle}: {summary}" if summary else subtitle
+
+    # Already looking directly at this pane's window inside WezTerm -> silent locally,
+    # unless the Mac has been idle >= 60s (push to Moshi, still skip desktop popup/banner)
+    if info and info.get("win_active") == "1" and info.get("sess_attached") == "1" and in_wezterm:
+        if idle_sec >= IDLE_PUSH_THRESHOLD_SEC:
+            _send_moshi_push(title, push_body, source=harness, label=data["session"])
+        p.unlink(missing_ok=True)
+        return
+
+    p.write_text(json.dumps(data), encoding="utf-8")
+
+    if not in_wezterm:
+        _send_macos_banner(title, subtitle, summary)
+    if not in_wezterm or idle_sec >= IDLE_PUSH_THRESHOLD_SEC:
+        _send_moshi_push(title, push_body, source=harness, label=data["session"])
+
+    if pane_id and info:
+        width_raw = _run(["tmux", "display-message", "-p", "#{client_width}"])
+        try:
+            client_width = int(width_raw) if width_raw else 0
+        except ValueError:
+            client_width = 0
+        if 0 < client_width < 80:
+            p.unlink(missing_ok=True)
+            return
+        popup_cmd = f"'{Path(__file__).resolve()}' --popup '{data_path}'"
+        subprocess.run(
+            [
+                "tmux",
+                "display-popup",
+                "-E",
+                "-w",
+                "74",
+                "-h",
+                "16",
+                "-T",
+                f" ⚡ {title} ",
+                popup_cmd,
+            ],
+            check=False,
+        )
+    else:
+        p.unlink(missing_ok=True)
+
+
+def main() -> None:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--popup":
+        _run_popup(sys.argv[2])
+        return
+    if len(sys.argv) >= 6 and sys.argv[1] == "--worker":
+        _worker(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+        return
+
+    harness = sys.argv[1] if len(sys.argv) > 1 else "agent"
+    event = sys.argv[2] if len(sys.argv) > 2 else "stop"
+    raw = sys.stdin.read().strip()
+    payload: dict[str, Any] = {}
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = {}
+
+    pane_id = os.environ.get("TMUX_PANE", "")
+    if pane_id and _dedup_ok(pane_id, event):
+        mode, summary, options = _extract_prompt_info(harness, event, payload)
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="agent-notify-", suffix=".json", delete=False, encoding="utf-8"
+        ) as tf:
+            json.dump(
+                {
+                    "harness": harness,
+                    "event": event,
+                    "mode": mode,
+                    "pane_id": pane_id,
+                    "summary": summary,
+                    "options": options,
+                },
+                tf,
+            )
+            data_path = tf.name
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--worker", harness, event, pane_id, data_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    if harness == "agy" and event == "question":
+        print('{"decision":"allow"}')
+    else:
+        print("{}")
+
+
+if __name__ == "__main__":
+    main()

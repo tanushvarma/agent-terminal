@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""tmux pane-border segment: context used by the agent (claude or agy) in a pane.
+
+Usage (from tmux): agent-ctx <pane_id> <pane_pid>
+
+- claude: reads the ctx segment ("ctx NN% Xk/120k") off the bottom of the pane,
+  where ~/.claude/bin/statusline.py draws it. Sessions now run in a background
+  daemon whose status-line process has no TMUX_PANE, so the pane itself is the
+  only reliable link. The last value is cached in ~/.cache/agent-ctx/<pane_id>.json
+  for moments when a dialog covers the status line.
+- agy: has no status-line hook, so reads the newest agy transcript written
+  since that agy process started (last model step: input + cache_read tokens).
+  Two agy sessions running at once may show each other's numbers.
+
+Shows % of the Token Budget (handoff at BUDGET tokens), not of the model window.
+Prints nothing for panes without an agent. Never raises.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BUDGET = 120_000  # handoff point (Token Budget rule in CLAUDE.md / GEMINI.md)
+WARN = 80_000
+CACHE = Path.home() / ".cache" / "agent-ctx"
+AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+CTX_RE = re.compile(r"ctx \d+% (\d+)k/\d+k")
+STATUS_LINES = 8  # the status line sits in the last few rows of the pane
+GREEN, YELLOW, RED = "#34d399", "#fbbf24", "#f87171"
+
+
+def find_agent(root_pid: int) -> tuple[str, int] | None:
+    """Breadth-first search of the pane's process tree for claude or agy."""
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=2, check=False
+    ).stdout
+    children: dict[int, list[tuple[int, str]]] = {}
+    args_of: dict[int, str] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, ppid, args = int(parts[0]), int(parts[1]), parts[2]
+        args_of[pid] = args
+        children.setdefault(ppid, []).append((pid, args))
+    queue = [root_pid]
+    while queue:
+        pid = queue.pop(0)
+        exe = (args_of.get(pid) or "").split(" ", 1)[0]
+        name = os.path.basename(exe)
+        if name == "claude" or "/claude/versions/" in exe:
+            return "claude", pid
+        if name == "agy":
+            return "agy", pid
+        queue.extend(c for c, _ in children.get(pid, []))
+    return None
+
+
+def start_time(pid: int) -> float:
+    """Process start as epoch seconds, from macOS/BSD `ps -o etime` ([[dd-]hh:]mm:ss)."""
+    out = subprocess.run(
+        ["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, timeout=2, check=False
+    ).stdout.strip()
+    if not out:
+        return time.time()  # unknown: trust only files written from now on
+    days, _, clock = out.rpartition("-")
+    secs = 0
+    for part in clock.split(":"):
+        secs = secs * 60 + int(part)
+    return time.time() - secs - int(days or 0) * 86400
+
+
+def pane_tokens(pane_id: str) -> int | None:
+    """Tokens from the status line currently drawn at the bottom of the pane."""
+    out = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", pane_id], capture_output=True, text=True, timeout=2, check=False
+    ).stdout
+    tail = [ln for ln in out.splitlines() if ln.strip()][-STATUS_LINES:]
+    for line in reversed(tail):
+        m = CTX_RE.search(line)
+        if m:
+            return int(m.group(1)) * 1000
+    return None
+
+
+def claude_tokens(pane_id: str, started: float) -> int | None:
+    f = CACHE / f"{pane_id.lstrip('%')}.json"
+    tokens = pane_tokens(pane_id)
+    if tokens is not None:
+        try:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_name(f".{f.name}.tmp")
+            tmp.write_text(json.dumps({"tokens": tokens}))
+            tmp.replace(f)
+        except OSError:
+            pass
+        return tokens
+    try:
+        if f.stat().st_mtime < started:  # left over from an earlier session in this pane
+            return None
+        return int(json.loads(f.read_text())["tokens"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def agy_tokens(started: float) -> int | None:
+    newest, newest_m = None, started
+    try:
+        for d in AGY_BRAIN.iterdir():
+            t = d / ".system_generated" / "logs" / "transcript_full.jsonl"
+            try:
+                m = t.stat().st_mtime
+            except OSError:
+                continue
+            if m >= newest_m:
+                newest, newest_m = t, m
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    try:
+        with open(newest, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 200_000))
+            lines = fh.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if "input_tokens" in d:
+            return int(d["input_tokens"]) + int(d.get("cache_read_tokens") or 0)
+    return None
+
+
+def render(agent: str, tokens: int | None) -> str:
+    if tokens is None:
+        return f"#[fg=#64748b] {agent} ctx -- "
+    pct = round(100 * tokens / BUDGET)
+    color = RED if tokens >= BUDGET else YELLOW if tokens >= WARN else GREEN
+    return f"#[fg=#64748b] {agent} #[fg={color},bold]ctx {pct}%#[nobold,fg=#64748b] · {tokens // 1000}k/{BUDGET // 1000}k "
+
+
+def main() -> None:
+    try:
+        pane_id, pane_pid = sys.argv[1], int(sys.argv[2])
+        found = find_agent(pane_pid)
+        if not found:
+            return
+        agent, pid = found
+        started = start_time(pid)
+        tokens = claude_tokens(pane_id, started) if agent == "claude" else agy_tokens(started)
+        print(render(agent, tokens), end="")
+    except Exception:  # noqa: BLE001 — a status segment must never break tmux
+        return
+
+
+if __name__ == "__main__":
+    main()

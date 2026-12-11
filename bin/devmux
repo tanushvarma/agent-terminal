@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# devmux — Launch a 7-window tmux coding workspace:
+#   1: editor       (full-width Neovim)
+#   2: orchestrator (Claude via orch-claude, or agy)
+#   3: slaves       (orchestrator HUD)
+#   4: github       (gh dash; L → lazygit)
+#   5: usage        (live per-agent token usage)
+#   6: chill        (focus bonsai | focus recap)
+#   7: local        (direct chat with local models)
+
+set -euo pipefail
+ORCH="${ORCH_HOME:-$HOME/Workspace/orchestrator}"  # https://github.com/tanushvarma/orchestrator
+
+setup_windows_in_session() {
+  local session="$1"
+  local dir="$2"
+  local editor_dir="$dir"
+  if [[ "$dir" == "$HOME" && -d "$HOME/Workspace" ]]; then
+    editor_dir="$HOME/Workspace"
+  fi
+
+  # Window 1: editor
+  tmux rename-window -t "${session}:1" "editor"
+  tmux send-keys -t "${session}:1" "cd '${editor_dir}' && nvim" C-m
+
+  # Window 2: orchestrator (agy or claude, interchangeable — ADR 0009)
+  tmux new-window -t "${session}" -n "orchestrator" -c "$ORCH"
+  tmux select-pane -t "${session}:orchestrator.1" -T "orchestrator"
+  tmux send-keys -t "${session}:orchestrator.1" "echo 'Orchestrator — run: agy  (or: orch-claude, when agy is rate-limited)'" C-m
+
+  # Window 3: slaves (orchestrator HUD)
+  tmux new-window -t "${session}" -n "slaves" -c "${dir}"
+  tmux send-keys -t "${session}:slaves" "$ORCH/bin/orch hud" C-m
+
+  # Window 4: github (gh dash; L → lazygit)
+  tmux new-window -t "${session}" -n "github" -c "${dir}"
+  tmux send-keys -t "${session}:github" "gh dash" C-m
+
+  # Window 5: usage (live token burn)
+  tmux new-window -t "${session}" -n "usage" -c "$HOME"
+  tmux send-keys -t "${session}:usage" "$ORCH/bin/agentboard" C-m
+
+  # Window 6: chill (bonsai left | recap right)
+  tmux new-window -t "${session}" -n "chill" -c "${dir}"
+  tmux send-keys -t "${session}:chill" "$ORCH/bin/focus bonsai" C-m
+  tmux split-window -h -p 50 -t "${session}:chill" -c "${dir}"
+  tmux send-keys -t "${session}:chill" "$ORCH/bin/focus recap" C-m
+
+  # Window 7: local (direct chat with local models)
+  tmux new-window -t "${session}" -n "local" -c "$HOME"
+  tmux send-keys -t "${session}:local" "$ORCH/bin/ask-local --chat" C-m
+
+  # Focus editor window
+  tmux select-window -t "${session}:1"
+}
+
+if [[ "${1:-}" == "--in-tmux" ]]; then
+  dir="${2:-$PWD}"
+  session="$(tmux display-message -p '#S')"
+
+  # Create or rename editor window if only 1 window exists, otherwise add missing windows
+  win_count="$(tmux list-windows -t "$session" | wc -l | tr -d ' ')"
+  if [[ "$win_count" -eq 1 ]]; then
+    setup_windows_in_session "$session" "$dir"
+  else
+    # Ensure all seven windows exist
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "editor"; then
+      editor_dir="$dir"
+      [[ "$dir" == "$HOME" && -d "$HOME/Workspace" ]] && editor_dir="$HOME/Workspace"
+      tmux new-window -t "$session" -n "editor" -c "$editor_dir"
+      tmux send-keys -t "${session}:editor" "nvim" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "orchestrator"; then
+      tmux new-window -t "$session" -n "orchestrator" -c "$ORCH"
+      tmux select-pane -t "${session}:orchestrator.1" -T "orchestrator"
+      tmux send-keys -t "${session}:orchestrator.1" "echo 'Orchestrator — run: agy  (or: orch-claude, when agy is rate-limited)'" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "slaves"; then
+      tmux new-window -t "$session" -n "slaves" -c "$dir"
+      tmux send-keys -t "${session}:slaves" "$ORCH/bin/orch hud" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "github"; then
+      tmux new-window -t "$session" -n "github" -c "$dir"
+      tmux send-keys -t "${session}:github" "gh dash" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "usage"; then
+      tmux new-window -t "$session" -n "usage" -c "$HOME"
+      tmux send-keys -t "${session}:usage" "$ORCH/bin/agentboard" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "chill"; then
+      tmux new-window -t "$session" -n "chill" -c "$dir"
+      tmux send-keys -t "${session}:chill" "$ORCH/bin/focus bonsai" C-m
+      tmux split-window -h -p 50 -t "${session}:chill" -c "$dir"
+      tmux send-keys -t "${session}:chill" "$ORCH/bin/focus recap" C-m
+    fi
+    if ! tmux list-windows -t "$session" -F '#W' | grep -qx "local"; then
+      tmux new-window -t "$session" -n "local" -c "$HOME"
+      tmux send-keys -t "${session}:local" "$ORCH/bin/ask-local --chat" C-m
+    fi
+    tmux select-window -t "${session}:editor"
+  fi
+  exit 0
+fi
+
+dir="$PWD"
+session="${1:-$(basename "$dir" | tr '.:' '--')}"
+
+if tmux has-session -t "$session" 2>/dev/null; then
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "$session"
+  else
+    tmux attach-session -t "$session"
+  fi
+  exit 0
+fi
+
+tmux new-session -d -s "$session" -c "$dir"
+setup_windows_in_session "$session" "$dir"
+
+if [[ -n "${TMUX:-}" ]]; then
+  tmux switch-client -t "$session"
+else
+  tmux attach-session -t "$session"
+fi

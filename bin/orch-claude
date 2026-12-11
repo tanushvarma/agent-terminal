@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# orch-claude: lean interactive Claude orchestrator (~22k baseline vs ~48k).
+# Core + orchestration tools only, no MCP servers, no Chrome, no skills listing
+# (the orchestrator runbook is imported by $ORCH_HOME/CLAUDE.md).
+cd "${ORCH_HOME:-$HOME/Workspace/orchestrator}" || exit 1
+exec claude \
+  --tools "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,Agent,AskUserQuestion,SendMessage,ListAgents,TodoWrite" \
+  --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
+  --no-chrome "$@"
